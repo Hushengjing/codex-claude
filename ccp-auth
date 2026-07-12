@@ -1,0 +1,134 @@
+#!/bin/bash
+# ccp-auth - Codex auth.json 接力同步（自动轮转多台机器）
+# 多台机器共享一个 Codex OAuth 账号时，用此脚本在机器间传递 auth token
+#
+# 用法: ccp-auth              自动切换到下一台机器（推送+拉取）
+#       ccp-auth <host>       指定目标机器（推送+拉取）
+#       ccp-auth --get [host] 只拉取不推送
+#       ccp-auth --list       查看机器列表和当前位置
+#       ccp-auth --add <host> 添加机器
+# 机器列表: ~/.codex/.ccp_hosts（每行一台）
+
+HOSTS_FILE=~/.codex/.ccp_hosts
+INDEX_FILE=~/.codex/.ccp_index
+AUTH_FILE=~/.codex/auth.json
+BACKUP_FILE=~/.codex/auth.json.bak
+LAST_HOST_FILE=~/.codex/.last_ccp_host
+
+mkdir -p ~/.codex
+
+# 从 auth.json 提取 account_id（tokens.account_id）
+get_account_id() {
+    python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['tokens']['account_id'])" "$1" 2>/dev/null
+}
+
+# 初始化机器列表（首次运行请编辑此文件）
+if [ ! -f "$HOSTS_FILE" ]; then
+    printf '%s\n' host-1 host-2 > "$HOSTS_FILE"
+    echo "⚠️  首次运行，请编辑 $HOSTS_FILE 填入你的机器列表（每行一个 SSH 主机名）"
+    exit 0
+fi
+
+# --add: 添加机器
+if [ "$1" = "--add" ]; then
+    [ -z "$2" ] && echo "用法: ccp-auth --add <host>" && exit 1
+    if grep -qx "$2" "$HOSTS_FILE" 2>/dev/null; then
+        echo "$2 已在列表中"
+    else
+        echo "$2" >> "$HOSTS_FILE"
+        echo "已添加 $2"
+    fi
+    exit 0
+fi
+
+# 读取机器列表
+mapfile -t HOSTS < "$HOSTS_FILE"
+if [ ${#HOSTS[@]} -eq 0 ]; then
+    echo "错误: $HOSTS_FILE 为空，请添加机器"
+    exit 1
+fi
+
+# --list: 显示列表和当前位置
+if [ "$1" = "--list" ]; then
+    INDEX=$(cat "$INDEX_FILE" 2>/dev/null || echo 0)
+    LAST=$(cat "$LAST_HOST_FILE" 2>/dev/null || echo "无")
+    echo "机器列表（下次目标 →）:"
+    for i in "${!HOSTS[@]}"; do
+        if [ "$i" -eq "$INDEX" ]; then
+            echo "  → ${HOSTS[$i]}"
+        else
+            echo "    ${HOSTS[$i]}"
+        fi
+    done
+    echo "上次来源: $LAST"
+    exit 0
+fi
+
+# --get: 只拉取不推送
+SKIP_PUSH=false
+if [ "$1" = "--get" ]; then
+    SKIP_PUSH=true
+    shift
+fi
+
+# 确定目标机器
+if [ -n "$1" ]; then
+    TARGET="$1"
+    # 找到指定机器的索引，下次从它之后开始
+    for i in "${!HOSTS[@]}"; do
+        if [ "${HOSTS[$i]}" = "$TARGET" ]; then
+            echo $(( (i + 1) % ${#HOSTS[@]} )) > "$INDEX_FILE"
+            break
+        fi
+    done
+else
+    INDEX=$(cat "$INDEX_FILE" 2>/dev/null || echo 0)
+    INDEX=$(( INDEX % ${#HOSTS[@]} ))
+    TARGET="${HOSTS[$INDEX]}"
+    echo $(( (INDEX + 1) % ${#HOSTS[@]} )) > "$INDEX_FILE"
+fi
+
+# ── 归还阶段：把上次拉的 auth 送回来源 ──
+LAST_HOST=$(cat "$LAST_HOST_FILE" 2>/dev/null)
+BAK_ID=$(get_account_id "$BACKUP_FILE")
+CUR_ID=$(get_account_id "$AUTH_FILE")
+
+if [ -n "$LAST_HOST" ] && [ -n "$BAK_ID" ] && ! $SKIP_PUSH; then
+    # 决定要推送的文件
+    if [ "$CUR_ID" = "$BAK_ID" ]; then
+        PUSH_FILE="$AUTH_FILE"
+        PUSH_LABEL="刷新"
+        PUSH_ID="$CUR_ID"
+    else
+        PUSH_FILE="$BACKUP_FILE"
+        PUSH_LABEL="备份原件"
+        PUSH_ID="$BAK_ID"
+    fi
+
+    # 比较本地待推送文件与远端文件的修改时间，保留更新的
+    LOCAL_MTIME=$(stat -f %m "$PUSH_FILE" 2>/dev/null || stat -c %Y "$PUSH_FILE" 2>/dev/null || echo 0)
+    REMOTE_MTIME=$(ssh "$LAST_HOST" "stat -f %m ~/.codex/auth.json 2>/dev/null || stat -c %Y ~/.codex/auth.json 2>/dev/null || echo 0" 2>/dev/null || echo 0)
+
+    if [ "$LOCAL_MTIME" -gt "$REMOTE_MTIME" ]; then
+        echo "归还（${PUSH_LABEL}）auth → ${LAST_HOST}  account: ${PUSH_ID:0:8}…"
+        scp "$PUSH_FILE" "${LAST_HOST}:~/.codex/auth.json" && \
+            echo "✓ 已推送 → ${LAST_HOST}" || \
+            echo "✗ 推送失败，继续拉取"
+    else
+        echo "跳过归还 → ${LAST_HOST}：远端更新"
+    fi
+fi
+
+# ── 拉取阶段 ──
+echo "拉取 auth.json ← ${TARGET} ..."
+if ! scp "${TARGET}:~/.codex/auth.json" "$AUTH_FILE"; then
+    echo "✗ 从 ${TARGET} 拉取失败"
+    exit 1
+fi
+
+NEW_ID=$(get_account_id "$AUTH_FILE")
+echo "✓ 已拉取 account: ${NEW_ID:0:8}… ← ${TARGET}"
+
+# 备份刚拉取的 auth（快照，下次归还用）
+cp "$AUTH_FILE" "$BACKUP_FILE"
+echo "$TARGET" > "$LAST_HOST_FILE"
